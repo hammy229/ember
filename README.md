@@ -56,6 +56,37 @@ Most people who use a language model send their words to someone else's server. 
 
 Doing that well is mostly engineering: loading weights safely from files nobody checked, getting the math exactly right, fitting in a browser's memory, and making it fast without guessing. Ember is a from-scratch attempt at all of it, with the evidence in the repo.
 
+## How I built it
+
+I wanted to know if I could write an engine that runs a real language model with no ML framework at all, get the math exactly right, and do it in about two weeks. I had never written an inference engine before. I wrote the plan out by date ([docs/PLAN.md](docs/PLAN.md)), and set one rule: no number goes in this README until a script anyone can rerun has measured it.
+
+**Correct before fast.** I built from the bottom up: tensors and a memory arena on Nov 5, matrix ops and softmax on Nov 6, the weight loader on Nov 7, attention and the full forward pass on Nov 8. None of it counted until the logits matched Hugging Face, so that became a CI test on Nov 9. The first match was on the 15M TinyStories model (largest difference 3.0e-5). To check that the tests could actually fail, I broke RoPE, the attention scale, and the causal mask on purpose, and the forward pass tests caught every one.
+
+**Speed, in the order I tried things.** Every step was timed before and after:
+
+- Reading the keys sideways inside attention was slow. Copying them transposed first made `MatMul` 11.7x faster at 1024 x 1024.
+- I left SIMD to the compiler at first, but small rewrites of `Linear` swung its speed by more than half. Writing out the vector registers by hand took one token from 1.98 ms to 1.23 ms, with logits identical to the bit.
+- On Qwen3 0.6B, 8-bit weights with f32 inputs ran at 45.4 tokens a second, with a mean KL of 0.0026 from the f32 model.
+- Rounding the inputs to 8 bits as well, so the multiply could use integer dot products the way llama.cpp's Q8_0 does, got it to 58.9 tokens a second. But the KL went up about 4x, to 0.011. I kept the faster version and published what it costs.
+- Against llama.cpp on the same model and CPU, Ember started at 33% of its writing speed and 19% of its prompt speed. Integer dot products and a lock-free thread pool brought that to 46% and 40%. It still loses, and the table stays in the README anyway, because the honest gap is more useful than a hidden one.
+
+**Does the model know when it's wrong?** Owning the logits means the engine can see how unsure the model is at every single token. Local-first routers need exactly that: some way to tell when the local answer isn't good enough and the request should go to a bigger model. So I ran Qwen3 0.6B on all 1319 GSM8K test questions (it got 62.1% right) and scored five uncertainty signals from its own logits.
+
+- Mean and max entropy both scored AUROC 0.740. Lowest margin scored 0.592. Entropy over only the first 32 tokens scored 0.646, so the signal builds up as the answer goes on.
+- The obvious worry was that entropy just tracks how hard a question looks. So I tested it directly against question length, which scores 0.687 on its own. Max entropy beat it by +0.053, and the whole 95% interval was above zero.
+- I only let `ember route` use signals that never go down as an answer grows (max entropy and lowest margin). That way it can stop mid-answer the moment the score crosses the threshold and still make the same call it would have made at the end.
+- I picked the threshold on half the questions and tested it on the other half. Escalating 28.9% of them caught 51.2% of the mistakes, and accuracy on the questions kept local went from 61.2% to 73.3%.
+
+**Breaking it on purpose.** A code and security review on Nov 12 found 7 bugs, like a huge token limit wrapping the cache size around, batch mode erasing its own input file, and a NaN sampling temperature. Each fix shipped with a test that fails without it.
+
+### What I learned
+
+- **Test against the reference, not your eyes:** output that reads fine can still be wrong, and matching Hugging Face's logits in CI is what proved it wasn't.
+- **Measure every speed change:** I couldn't predict what the compiler's vectorizer would do, so spelling the code out and timing it beat guessing.
+- **Every speedup has a price:** 8-bit inputs bought 30% more speed for about 4x the KL divergence, and both numbers belong in the README.
+- **Beat the boring baseline:** question length was a real competitor, and beating it is what makes the routing result mean something.
+- **Publish the losses:** the llama.cpp gap and the cost of 8 bits sit right next to the wins.
+
 ## How it works
 
 1. **Load.** `MappedFile` maps `model.safetensors` read-only. A strict JSON parser reads the header, every offset and shape is checked, and f16 or bf16 weights are widened to f32 exactly, or quantized straight to 8 bits a row at a time. ([docs/loader.md](docs/loader.md))
